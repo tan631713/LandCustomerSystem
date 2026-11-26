@@ -1,0 +1,231 @@
+diff --git a/customer_land_header.py b/customer_land_header.py
+index a493449..54a5d03 100644
+--- a/customer_land_header.py
++++ b/customer_land_header.py
+@@ -45,8 +45,12 @@ def displayed_owner_name(record):
+ def shares_from_group(group):
+     """One dict per ownership of ``group`` that has a usable positive share."""
+ 
++    return shares_from_records(group.records)
++
++
++def shares_from_records(records):
+     shares = []
+-    for record in group.records:
++    for record in records:
+         raw = record.get("raw") or {}
+         numerator = _fraction(raw.get("numerator"))
+         denominator = _fraction(raw.get("denominator"))
+@@ -347,9 +351,13 @@ class LandHeaderMixin:
+ 
+     def on_land_header_owner_clicked(self, record_id):
+         # Same path as clicking that owner in the list: on_record_select loads it.
+-        if self.plan_view_active():
++        # In the 都市計畫 view (or when the owner is outside the current search
++        # result) load it directly; load_record() also selects it in the plan tree.
++        if self.selected_record_id is not None and int(record_id) == int(self.selected_record_id):
+             return
+-        self.select_record_in_table(record_id)
++        if not self.plan_view_active() and self.select_record_in_table(record_id):
++            return
++        self.load_record(record_id)
+ 
+     def _share_group_for_selected_record(self):
+         """The LandGroup holding the selected record, without changing the list page.
+@@ -396,6 +404,22 @@ class LandHeaderMixin:
+             show_plan=self.urban_plans_available(),
+         )
+         group = None if self.plan_view_active() else self._share_group_for_selected_record()
+-        header.set_shares(
+-            shares_from_group(group) if group is not None else [], self.selected_record_id
+-        )
++        if group is not None:
++            shares = shares_from_group(group)
++        else:
++            # 都市計畫 view, or the record is outside the current search result:
++            # build the bar from all the data the client holds.
++            shares = self._share_records_from_all_data()
++        header.set_shares(shares, self.selected_record_id)
++
++    def _share_records_from_all_data(self):
++        finder = getattr(self, "land_share_records_for_selected", None)
++        if not callable(finder):
++            return []
++        try:
++            return shares_from_records(finder())
++        except Exception:  # the header must never break loading a record
++            import logging
++
++            logging.getLogger(__name__).exception("持分橫條 could not be built")
++            return []
+diff --git a/customer_owner_lands.py b/customer_owner_lands.py
+index 294e170..4f7a360 100644
+--- a/customer_owner_lands.py
++++ b/customer_owner_lands.py
+@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+ 
+ from customer_domain import PING_CONVERSION_FACTOR
+ from customer_flow_layout import FlowLayout
+-from customer_land_tree import owner_identity, ownership_area
++from customer_land_tree import land_identity, owner_identity, ownership_area
+ from customer_security import decrypt_value
+ from customer_theme import repolish, token
+ from customer_ui_loader import find_child, load_ui
+@@ -89,6 +89,24 @@ def owner_key_of_row(row, decrypt):
+     return owner_identity(record)
+ 
+ 
++def land_key_of_row(row):
++    """The land tree's land identity for one database/API row."""
++
++    def value(key):
++        try:
++            return row[key]
++        except (KeyError, IndexError):
++            return None
++
++    return land_identity(
++        {
++            "id": row["id"],
++            "land_id": value("land_id"),
++            "raw": {key: value(key) for key in ("district", "section", "subsection", "land_number")},
++        }
++    )
++
++
+ def build_owner_index(rows, decrypt):
+     """{owner identity: [row, ...]} over every row."""
+ 
+@@ -379,8 +397,6 @@ class OwnerLandsMixin:
+             host_layout.insertWidget(index, bar)
+         bar.recordClicked.connect(self.on_owner_land_clicked)
+         self.owner_lands_bar = bar
+-        self._owner_lands_index = None
+-        self._owner_lands_index_key = None
+         return bar
+ 
+     def _owner_lands_rows(self, repository):
+@@ -403,14 +419,37 @@ class OwnerLandsMixin:
+ 
+         return decrypt
+ 
+-    def _owner_lands_owner_index(self, repository, processor):
++    def _owner_lands_all_index(self, repository, processor):
++        """{"by_id", "owners", "lands"} over every row, rebuilt when the data changes."""
++
+         key = (id(repository), getattr(repository, "data_revision", None))
+-        if self._owner_lands_index is None or key != self._owner_lands_index_key or key[1] is None:
+-            self._owner_lands_index = build_owner_index(
+-                self._owner_lands_rows(repository), self._owner_lands_decrypt(processor)
+-            )
++        index = getattr(self, "_owner_lands_index", None)
++        if index is None or key != getattr(self, "_owner_lands_index_key", None) or key[1] is None:
++            rows = self._owner_lands_rows(repository)
++            decrypt = self._owner_lands_decrypt(processor)
++            lands = {}
++            for row in rows:
++                lands.setdefault(land_key_of_row(row), []).append(row)
++            index = {
++                "by_id": {int(row["id"]): row for row in rows},
++                "owners": build_owner_index(rows, decrypt),
++                "lands": lands,
++            }
++            self._owner_lands_index = index
+             self._owner_lands_index_key = key
+-        return self._owner_lands_index
++        return index
++
++    def _owner_lands_current_row(self, repository, index):
++        row = index["by_id"].get(int(self.selected_record_id))
++        if row is None:
++            row = repository.get_customer(self.selected_record_id)
++        return row
++
++    def _owner_lands_records(self, processor, rows, current_row):
++        rows = list(rows or [current_row])
++        if not any(int(row["id"]) == int(current_row["id"]) for row in rows):
++            rows.append(current_row)
++        return [processor.build_record(row, include_search_text=False) for row in rows]
+ 
+     def owner_lands_for_selected(self):
+         """(current processed record, [processed records of the same owner]) or None."""
+@@ -419,27 +458,30 @@ class OwnerLandsMixin:
+             return None
+         repository = self.active_record_repository()
+         processor = self.create_record_processor()
+-        index = self._owner_lands_owner_index(repository, processor)
+-        current_row = None
+-        for rows in index.values():
+-            for row in rows:
+-                if int(row["id"]) == int(self.selected_record_id):
+-                    current_row = row
+-                    break
+-            if current_row is not None:
+-                break
++        index = self._owner_lands_all_index(repository, processor)
++        current_row = self._owner_lands_current_row(repository, index)
+         if current_row is None:
+-            current_row = repository.get_customer(self.selected_record_id)
+-            if current_row is None:
+-                return None
++            return None
+         identity = owner_key_of_row(current_row, self._owner_lands_decrypt(processor))
+-        rows = list(index.get(identity) or [current_row])
+-        if not any(int(row["id"]) == int(current_row["id"]) for row in rows):
+-            rows.append(current_row)
+-        records = [processor.build_record(row, include_search_text=False) for row in rows]
++        records = self._owner_lands_records(processor, index["owners"].get(identity), current_row)
+         current = next(r for r in records if int(r["id"]) == int(current_row["id"]))
+         return current, records
+ 
++    def land_share_records_for_selected(self):
++        """Processed records of every owner on the selected record's land (all data, not just the list)."""
++
++        if self.selected_record_id is None:
++            return []
++        repository = self.active_record_repository()
++        processor = self.create_record_processor()
++        index = self._owner_lands_all_index(repository, processor)
++        current_row = self._owner_lands_current_row(repository, index)
++        if current_row is None:
++            return []
++        return self._owner_lands_records(
++            processor, index["lands"].get(land_key_of_row(current_row)), current_row
++        )
++
+     def refresh_owner_lands(self, *, new_record=False):
+         bar = getattr(self, "owner_lands_bar", None)
+         if bar is None:
+diff --git a/tests/test_owner_lands.py b/tests/test_owner_lands.py
+index cd48160..8dafd74 100644
+--- a/tests/test_owner_lands.py
++++ b/tests/test_owner_lands.py
+@@ -219,6 +219,28 @@ class LocalDatabaseTests(_WindowCase):
+         self.assertEqual(self.window.selected_record_id, ids[4])
+         self.assertEqual(self.window.get_field_text("section"), "大湳段")
+ 
++    def test_share_bar_shows_in_plan_view_and_switches_owner(self):
++        ids = self.add_lands()
++        self.window.select_record_in_table(ids[0])
++        self.window.plan_view_active = lambda: True
++        self.window.load_record(ids[0])
++        bar = self.window.land_header.share_bar
++        self.assertFalse(bar.isHidden())
++        self.assertEqual(sorted(item["record_id"] for item in bar.shares()), sorted(ids[:2]))
++        self.window.land_header.ownerClicked.emit(ids[1])
++        self.application.processEvents()
++        self.assertEqual(self.window.selected_record_id, ids[1])
++        self.assertEqual(self.window.owner_lands_bar.summary_plain_text(), "李小華 名下共 1 筆土地")
++
++    def test_share_bar_shows_for_a_record_outside_the_search_result(self):
++        ids = self.add_lands()
++        self.window.search_input.setText("南崁段")
++        self.window.refresh_records(ids[0])
++        wait_for_search(self.application, self.window)
++        self.window.load_record(ids[0])
++        shares = self.window.land_header.share_bar.shares()
++        self.assertEqual(sorted(item["record_id"] for item in shares), sorted(ids[:2]))
++
+     def test_new_record_hides_the_bar(self):
+         ids = self.add_lands()
+         self.window.select_record_in_table(ids[0])
