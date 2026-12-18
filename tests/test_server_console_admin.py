@@ -422,3 +422,90 @@ class MigrationImportSubcommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _OverviewConnection:
+    def __init__(self, *, counts, users, changes, saves):
+        self.counts, self.users, self.changes, self.saves = counts, users, changes, saves
+        self.statements = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def execute(self, statement, parameters=()):
+        normalized = " ".join(statement.split())
+        self.statements.append(normalized)
+        if "FROM record_change_logs c LEFT JOIN" in normalized:
+            return _Result(self.changes)
+        if "FROM audit_logs a LEFT JOIN" in normalized:
+            return _Result(self.saves)
+        if "FROM users ORDER BY" in normalized:
+            return _Result(self.users)
+        if "SELECT (SELECT COUNT(*) FROM owners)" in normalized:
+            return _Result(self.counts)
+        raise AssertionError(f"unexpected SQL: {normalized}")
+
+
+class ConsoleOverviewSubcommandTests(unittest.TestCase):
+    def _run(self, connection):
+        from server_console_admin import run_console_overview
+
+        with patch("server_console_admin.load_postgres_dsn", return_value="postgresql://protected"), \
+             patch("psycopg.connect", return_value=connection):
+            return _run_with_stdin(run_console_overview, {})
+
+    def test_reports_counts_users_and_field_changes_with_actor(self):
+        import datetime
+
+        moment = datetime.datetime(2026, 12, 18, 9, 42, tzinfo=datetime.timezone.utc)
+        later = moment + datetime.timedelta(minutes=5)
+        connection = _OverviewConnection(
+            counts=(609, 767, 2020, 2),
+            users=[("tan", "", "admin", True, moment), ("office", "", "editor", True, None)],
+            changes=[
+                (moment, "修改資料", "total_declared_value", "公告現值", "21000", "23500", 7,
+                 "桃園區", "大興段", "88", "tan"),
+                (moment, "修改資料", "owner_name", "姓名", "enc:v1:old", "enc:v1:new", 7,
+                 "桃園區", "大興段", "88", "tan"),
+            ],
+            saves=[(later, "tan", "api_create_record", 9, "", "中路段", "312")],
+        )
+        exit_code, reply = self._run(connection)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(reply["counts"], {"owners": 609, "lands": 767, "ownerships": 2020, "users": 2})
+        self.assertEqual([user["username"] for user in reply["users"]], ["tan", "office"])
+        self.assertEqual(reply["users"][1]["last_login_at"], "")
+        newest, value_change, secret_change = reply["changes"]
+        self.assertEqual(newest["action"], "新增")
+        self.assertEqual(newest["land"], "中路段 312 地號")
+        self.assertEqual(value_change["actor"], "tan")
+        self.assertEqual(value_change["land"], "桃園區 大興段 88 地號")
+        self.assertEqual((value_change["old"], value_change["new"]), ("21000", "23500"))
+        self.assertTrue(secret_change["encrypted"])
+        self.assertEqual((secret_change["old"], secret_change["new"]), ("", ""))
+
+    def test_reply_never_contains_ciphertext_of_encrypted_fields(self):
+        import datetime
+
+        moment = datetime.datetime(2026, 12, 18, 9, 42, tzinfo=datetime.timezone.utc)
+        connection = _OverviewConnection(
+            counts=(0, 0, 0, 1), users=[],
+            changes=[(moment, "修改資料", "address", "地址", "enc:v1:AAAA", "enc:v1:BBBB", 1,
+                      "", "", "", "")],
+            saves=[],
+        )
+        exit_code, reply = self._run(connection)
+        self.assertEqual(exit_code, 0)
+        self.assertNotIn("enc:v1", json.dumps(reply, ensure_ascii=False))
+
+    def test_database_failure_is_one_json_error(self):
+        with patch("server_console_admin.load_postgres_dsn", return_value="postgresql://protected"), \
+             patch("psycopg.connect", side_effect=OSError("down")):
+            from server_console_admin import run_console_overview
+
+            exit_code, reply = _run_with_stdin(run_console_overview, {})
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(reply["status"], "error")

@@ -1,4 +1,4 @@
-"""The main window's cards, each drawn on a single canvas.
+"""Status banner and start-up steps, each drawn on a single canvas.
 
 Every native window costs several milliseconds to create on this project's
 target laptops, so instead of one Label per text the panels draw their text as
@@ -8,16 +8,12 @@ Numbers are the spec's (伺服器控制台_畫面規格.md) in design pixels.
 
 from __future__ import annotations
 
-import tkinter as tk
-
-from PIL import Image, ImageTk
-
 from server_console.ui_theme import (
-    BORDER, BROWN, BROWN_BG, BUTTON_BORDER, CARD_BG, FONT_MONO, GREEN, PRIMARY, RED, STATUS_PALETTE, TEXT,
+    BORDER, BROWN, BROWN_BG, BUTTON_BORDER, CARD_BG, FONT_MONO, GREEN, PRIMARY, RED, STATUS_PALETTE,
     TEXT_MUTED, TEXT_SECONDARY, blend, px, scaled_font,
 )
 from server_console.ui_widgets import (
-    CanvasButton, CanvasCheck, Panel, circle_photo, ellipsize, fit_text,
+    CanvasButton, Panel, circle_photo, fit_text,
 )
 
 _STEP_STYLES = {
@@ -28,31 +24,6 @@ _STEP_STYLES = {
     "skipped": (CARD_BG, BROWN, BROWN, "略過", BROWN),
 }
 _STEP_PENDING = (CARD_BG, BUTTON_BORDER, TEXT_MUTED, "未執行", TEXT_MUTED)
-
-
-class TitleBar(tk.Canvas):
-    """48px white bar: server icon, name, version and the auto-restart checkbox."""
-
-    def __init__(self, master, icon_photo, title, version_text, variable, on_toggle):
-        self._height = px(48)
-        super().__init__(master, width=1, height=self._height, bg=CARD_BG, highlightthickness=0, bd=0)
-        self._icon_photo = icon_photo
-        self.create_image(px(20), self._height // 2, image=icon_photo, anchor="w")
-        title_font = scaled_font(16, "bold")
-        self.create_text(px(54), self._height // 2, text=title, anchor="w", font=title_font, fill=TEXT)
-        self.create_text(
-            px(54) + title_font.measure(title) + px(12), self._height // 2, text=version_text, anchor="w",
-            font=scaled_font(13), fill=TEXT_SECONDARY,
-        )
-        self._line = self.create_rectangle(0, 0, 0, 0, width=0, fill=BORDER)
-        self.check = CanvasCheck(self, "意外停止時自動重啟", variable, command=on_toggle, bg=CARD_BG)
-        self._check_item = self.create_window(0, self._height // 2, anchor="e", window=self.check)
-        self.bind("<Configure>", self._relayout, add="+")
-
-    def _relayout(self, event):
-        width = event.width
-        self.coords(self._line, 0, self._height - max(1, px(1)), width, self._height)
-        self.coords(self._check_item, width - px(20), self._height // 2)
 
 
 class StatusBar(Panel):
@@ -131,9 +102,10 @@ class StepsPanel(Panel):
     ROW_HEIGHT = 24
     ROW_GAP = 14
 
-    def __init__(self, master, count):
+    def __init__(self, master, count, title="啟動步驟"):
         super().__init__(master, fill=CARD_BG, border=BORDER, radius=10)
-        self.text(18, 28, "啟動步驟", 15, "bold")
+        self._title_item = self.text(20, 28, title, 15, "bold")
+        self._summary = self.text(0, 28, "", 13, anchor="e")
         self._rows = []
         for _ in range(count):
             self._rows.append({
@@ -149,6 +121,9 @@ class StepsPanel(Panel):
         self._status_width = scaled_font(12).measure("進行中")
         self.configure(height=px(self.ROW_TOP + count * (self.ROW_HEIGHT + self.ROW_GAP) + 4))
         self.bind("<Configure>", lambda _e: self._relayout(), add="+")
+
+    def set_summary(self, text, color=TEXT_SECONDARY):
+        self.itemconfigure(self._summary, text=text, fill=color)
 
     def set_rows(self, steps):
         self._data = list(steps)
@@ -168,7 +143,10 @@ class StepsPanel(Panel):
 
     def _relayout(self):
         width = self.winfo_width()
-        if width <= 1 or not self._data:
+        if width <= 1:
+            return
+        self.coords(self._summary, width - px(20), px(28))
+        if not self._data:
             return
         y = px(self.ROW_TOP)
         for step, row in zip(self._data, self._rows):
@@ -190,200 +168,3 @@ class StepsPanel(Panel):
             self.configure(height=wanted)
 
 
-class ConnectionPanel(Panel):
-    """連線資訊: four value rows with copy buttons, plus the QR code."""
-
-    ROWS = (
-        ("api_url", "手機網址"), ("certificate_url", "iPhone 憑證"),
-        ("certificate_sha256", "CA 指紋"), ("netbird_ip", "NetBird IP"),
-    )
-    ROW_TOP = 67
-    ROW_PITCH = 42
-
-    def __init__(self, master, on_copy):
-        super().__init__(master, fill=CARD_BG, border=BORDER, radius=10)
-        self.text(18, 28, "連線資訊", 15, "bold")
-        self._captions = {}
-        self._value_items = {}
-        self._button_items = {}
-        self.copy_buttons: dict[str, CanvasButton] = {}
-        self._values: dict[str, str] = {}
-        for key, caption in self.ROWS:
-            self._captions[key] = self.text(18, 0, caption, 13, color=TEXT_SECONDARY)
-            self._value_items[key] = self.text(132, 0, "—", 13, family=FONT_MONO)
-            button = CanvasButton(
-                self, "複製", lambda k=key: on_copy(k), "gray", "copy", height=32, font_size=12,
-                backdrop=CARD_BG, texts=("已複製",), width=0,
-            )
-            self.copy_buttons[key] = button
-            self._button_items[key] = self.create_window(0, 0, anchor="e", window=button)
-        self._qr_item = self.create_image(0, 0, anchor="nw")
-        self._qr_caption = self.text(0, 0, "手機掃描開啟", 12, color=TEXT_SECONDARY, anchor="center")
-        self._qr_photos: dict[str, ImageTk.PhotoImage] = {}
-        self._wanted_qr = ""
-        self._mono_width = max(1, scaled_font(13, family=FONT_MONO).measure("0"))
-        self.configure(height=px(226))
-        self.bind("<Configure>", lambda _e: self._relayout(), add="+")
-
-    def set_values(self, values: dict[str, str]) -> None:
-        self._values = dict(values)
-        for key, _caption in self.ROWS:
-            self.copy_buttons[key].set_enabled(bool(values.get(key)))
-        self._relayout()
-
-    def set_qr(self, url: str) -> None:
-        """The QR image (segno + Pillow) is made a moment later so the window can
-        appear first; the newest request wins."""
-
-        self._wanted_qr = url or ""
-        key = self._wanted_qr or "faded"
-        if key in self._qr_photos:
-            self.itemconfigure(self._qr_item, image=self._qr_photos[key])
-        else:
-            self.after(30, self._build_qr)
-
-    def _build_qr(self) -> None:
-        from server_console.qrcode_widget import qr_image
-
-        url = self._wanted_qr
-        key = url or "faded"
-        if key not in self._qr_photos:
-            picture = qr_image(url or "https://example.invalid/", faded=not url)
-            side = px(125)
-            self._qr_photos[key] = ImageTk.PhotoImage(picture.resize((side, side), Image.NEAREST))
-        self.itemconfigure(self._qr_item, image=self._qr_photos[key])
-
-    def _relayout(self):
-        width = self.winfo_width()
-        if width <= 1:
-            return
-        button_right = width - px(178)
-        qr_left = width - px(18) - px(125)
-        self.coords(self._qr_item, qr_left, px(24))
-        self.coords(self._qr_caption, qr_left + px(62), px(24 + 125 + 20))
-        for index, (key, _caption) in enumerate(self.ROWS):
-            center = px(self.ROW_TOP + self.ROW_PITCH * index)
-            button = self.copy_buttons[key]
-            self.coords(self._captions[key], px(18), center)
-            self.coords(self._value_items[key], px(132), center)
-            self.coords(self._button_items[key], button_right, center)
-            full = self._values.get(key, "")
-            available = button_right - button.winfo_reqwidth() - px(12) - px(132)
-            text = ellipsize(full, max(8, available // self._mono_width)) if full else "—"
-            self.itemconfigure(self._value_items[key], text=text)
-
-
-class SystemPanel(Panel):
-    """系統狀態: 3 columns x 2 rows of caption + value."""
-
-    FIELDS = (
-        ("service", "PostgreSQL 服務"), ("service_state", "服務狀態"), ("database", "資料庫"),
-        ("accounts", "帳號數"), ("records", "資料筆數"), ("backup", "最後備份"),
-    )
-
-    def __init__(self, master):
-        super().__init__(master, fill=CARD_BG, border=BORDER, radius=10)
-        self.text(18, 28, "系統狀態", 15, "bold")
-        self._captions = [self.text(0, 0, caption, 12, color=TEXT_SECONDARY) for _key, caption in self.FIELDS]
-        self._values = {key: self.text(0, 0, "—", 14) for key, _caption in self.FIELDS}
-        self._full: dict[str, str] = {}
-        self._font = scaled_font(14)
-        self.configure(height=px(156))
-        self.bind("<Configure>", lambda _e: self._relayout(), add="+")
-
-    def set_value(self, key: str, text: str, color: str = TEXT) -> None:
-        self._full[key] = text
-        self.itemconfigure(self._values[key], fill=color)
-        self._fit_value(key)
-
-    def _fit_value(self, key: str) -> None:
-        width = self.winfo_width()
-        text = self._full.get(key, "—")
-        if width > 1:
-            column_width = (width - px(18)) / 3
-            text = fit_text(self._font, text, int(column_width - px(14)))
-        self.itemconfigure(self._values[key], text=text)
-
-    def _relayout(self):
-        width = self.winfo_width()
-        if width <= 1:
-            return
-        column_width = (width - px(18)) / 3
-        for index, (key, _caption) in enumerate(self.FIELDS):
-            column, row = index % 3, index // 3
-            x = px(18) + column_width * column
-            caption_y = px(58 + 52 * row)
-            self.coords(self._captions[index], x, caption_y)
-            self.coords(self._values[key], x, caption_y + px(21))
-            self._fit_value(key)
-
-
-class TabBar(tk.Canvas):
-    """日誌 | 管理 tabs on the left, tool widgets on the right, all one window."""
-
-    def __init__(self, master, tabs, on_select):
-        self._tabs = list(tabs)
-        self._on_select = on_select
-        self._height = px(48)
-        self._active = None
-        super().__init__(master, width=1, height=self._height, bg=CARD_BG, highlightthickness=0, bd=0)
-        self._line = self.create_rectangle(0, 0, 0, 0, width=0, fill=BORDER)
-        self._underline = self.create_rectangle(0, 0, 0, 0, width=0, fill=PRIMARY, state="hidden")
-        self._cells: dict[str, tuple[int, int]] = {}
-        self._texts = {}
-        left = px(12)
-        for key, label in self._tabs:
-            cell_width = px(72)
-            self._cells[key] = (left, left + cell_width)
-            self._texts[key] = self.create_text(
-                left + cell_width // 2, (self._height - px(3)) // 2, text=label, font=scaled_font(14),
-                fill=TEXT_SECONDARY,
-            )
-            left += cell_width + px(8)
-        self._tools: list[tuple[int, tk.Widget, int]] = []  # (window item, widget, gap to the tool on its left, design px)
-        self.configure(cursor="arrow")
-        self.bind("<Configure>", self._relayout, add="+")
-        self.bind("<ButtonRelease-1>", self._click)
-        self.bind("<Motion>", self._motion)
-
-    def add_tool(self, widget, gap_before: int) -> int:
-        item = self.create_window(0, self._height // 2, anchor="e", window=widget)
-        self._tools.append((item, widget, gap_before))
-        return item
-
-    def set_tools_visible(self, visible: bool) -> None:
-        for item, _widget, _gap in self._tools:
-            self.itemconfigure(item, state="normal" if visible else "hidden")
-
-    def set_active(self, key: str) -> None:
-        self._active = key
-        for name, item in self._texts.items():
-            active = name == key
-            self.itemconfigure(item, fill=PRIMARY if active else TEXT_SECONDARY,
-                               font=scaled_font(14, "bold" if active else "normal"))
-        left, right = self._cells[key]
-        self.coords(self._underline, left, self._height - px(3), right, self._height)
-        self.itemconfigure(self._underline, state="normal")
-
-    def _cell_at(self, x):
-        for key, (left, right) in self._cells.items():
-            if left <= x < right:
-                return key
-        return None
-
-    def _motion(self, event):
-        self.configure(cursor="hand2" if self._cell_at(event.x) else "arrow")
-
-    def _click(self, event):
-        key = self._cell_at(event.x)
-        if key and event.y < self._height:
-            self._on_select(key)
-
-    def _relayout(self, event):
-        width = event.width
-        self.coords(self._line, 0, self._height - max(1, px(1)), width, self._height)
-        self.tag_raise(self._underline)
-        right = width - px(12)
-        for item, widget, gap in reversed(self._tools):
-            self.coords(item, right, self._height // 2)
-            right -= widget.winfo_reqwidth() + px(gap)

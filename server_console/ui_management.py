@@ -1,5 +1,5 @@
-"""管理 tab: three equal cards side by side (建立第一個管理員 / 管理員密碼恢復 /
-匯入遷移包), forms inline, per 伺服器控制台_畫面規格.md.
+"""帳號 and 遷移匯入 pages: the forms that change accounts or import data
+(建立第一個管理員 / 管理員密碼恢復 on 帳號, 匯入遷移包 on 遷移匯入).
 
 Passwords live only in Tk variables that are cleared the moment the payload is
 built; nothing here logs them.
@@ -18,7 +18,7 @@ from server_console.ui_theme import (
     BORDER, BROWN, CARD_BG, GRAY_BG, PRIMARY, TEXT, TEXT_MUTED, TEXT_SECONDARY, px, scaled_font,
 )
 from server_console.ui_widgets import (
-    Box, CanvasButton, Dropdown, Label, PageScroller, RoundedEntry, RoundedFrame, ellipsize,
+    Box, CanvasButton, Dropdown, Label, RoundedEntry, RoundedFrame, ellipsize,
 )
 
 MIN_PASSWORD_LENGTH = 10
@@ -58,17 +58,17 @@ class _Card(RoundedFrame):
         super().__init__(parent, fill=CARD_BG, border=BORDER, radius=10)
         self.grid_rowconfigure(2, weight=1)
         self.grid_columnconfigure(0, weight=1)
-        Label(self, title, 15, "bold").grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 4))
-        self.description = Label(self, description, 12, color=TEXT_SECONDARY, wraplength=240)
-        self.description.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        Label(self, title, 15, "bold").grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 4))
+        self.description = Label(self, description, 12.5, color=TEXT_SECONDARY, wraplength=240)
+        self.description.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 10))
         self.body = Box(self)
-        self.body.grid(row=2, column=0, sticky="nsew", padx=16)
+        self.body.grid(row=2, column=0, sticky="nsew", padx=20)
         self.footer = Box(self)
-        self.footer.grid(row=3, column=0, sticky="ew", padx=16, pady=(10, 14))
+        self.footer.grid(row=3, column=0, sticky="ew", padx=20, pady=(10, 18))
         self.bind("<Configure>", self._rewrap, add="+")
 
     def _rewrap(self, event):
-        self.description.set_wrap_px(max(px(120), event.width - 2 * px(16)))
+        self.description.set_wrap_px(max(px(120), event.width - 2 * px(20)))
 
 
 class _Notice(RoundedFrame):
@@ -84,19 +84,19 @@ class _Notice(RoundedFrame):
         self.label.configure(text=text)
 
 
-class ManagementTab:
-    def __init__(self, parent, app):
+class ManagementForms:
+    """Builds the account cards into `accounts_parent` (two columns) and the
+    import card into `import_parent`; `refresh` keeps both in step."""
+
+    def __init__(self, accounts_parent, import_parent, app):
         self.app = app
-        self.scroller = PageScroller(parent, background=CARD_BG)
-        self.scroller.pack(fill="both", expand=True)
-        content = self.scroller.content
-        content.configure(bg=CARD_BG)
-        for column in range(3):
-            content.grid_columnconfigure(column, weight=1, uniform="cards")
-        content.grid_rowconfigure(0, weight=1)
-        self._build_bootstrap(content)
-        self._build_recover(content)
-        self._build_import(content)
+        for column in range(2):
+            accounts_parent.grid_columnconfigure(column, weight=1, uniform="cards")
+        accounts_parent.grid_rowconfigure(0, weight=1)
+        import_parent.grid_columnconfigure(0, weight=1)
+        self._build_recover(accounts_parent)
+        self._build_bootstrap(accounts_parent)
+        self._build_import(import_parent)
         self._last_signature = None
 
     # ------------------------------------------------------------------ cards
@@ -105,7 +105,7 @@ class ManagementTab:
             content, "建立第一個管理員",
             "僅在資料庫沒有任何帳號時可用。若要匯入遷移包，請先匯入，不要建立管理員。",
         )
-        self.bootstrap_card.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=12)
+        self.bootstrap_card.grid(row=0, column=1, sticky="new", padx=(8, 0))
         self.bootstrap_username = _Field(
             self.bootstrap_card.body, "管理員帳號", placeholder="例如 chen.office",
             hint="建議不要使用 admin 等容易猜到的名稱",
@@ -126,7 +126,7 @@ class ManagementTab:
             content, "管理員密碼恢復",
             "驗證用帳號必須是目前可登入的其他帳號。失敗時原密碼與正式資料都不會修改。",
         )
-        self.recover_card.grid(row=0, column=1, sticky="nsew", padx=6, pady=12)
+        self.recover_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         body = self.recover_card.body
         picker = Box(body)
         picker.pack(fill="x", pady=(0, 8))
@@ -149,10 +149,10 @@ class ManagementTab:
             content, "匯入遷移包",
             "從單機版或舊主機匯出的遷移包。匯入前會先建立安全備份，完成後自動重新啟動。",
         )
-        self.import_card.grid(row=0, column=2, sticky="nsew", padx=(6, 12), pady=12)
+        self.import_card.grid(row=0, column=0, sticky="nsew")
         body = self.import_card.body
         self.selected_package: Path | None = None
-        self.file_box = tk.Canvas(body, height=px(44), bg=CARD_BG, highlightthickness=0, bd=0)
+        self.file_box = tk.Canvas(body, height=px(44), width=1, bg=CARD_BG, highlightthickness=0, bd=0)
         self.file_box.pack(fill="x")
         self.file_box.bind("<Configure>", lambda _e: self._draw_file_box())
         CanvasButton(body, "選擇檔案…", self._choose_file, "gray", height=34, font_size=13,

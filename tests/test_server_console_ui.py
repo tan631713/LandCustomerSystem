@@ -17,7 +17,9 @@ except tk.TclError:  # pragma: no cover - headless machine
 
 if _ROOT is not None:
     from server_console import ui_theme
-    from server_console.ui_panels import ConnectionPanel, StatusBar, StepsPanel, SystemPanel, TabBar
+    from server_console.ui_cards import ChipBar, KeyValuePanel, TablePanel, TogglePanel
+    from server_console.ui_panels import StatusBar, StepsPanel
+    from server_console.ui_sidebar import NAV_ITEMS, Sidebar
     from server_console.ui_theme import BROWN, GREEN, RED, TEXT, blend, px
     from server_console.ui_widgets import (
         Box, CanvasButton, Dropdown, Label, RoundedEntry, ellipsize, fit_text, rounded_image,
@@ -161,37 +163,6 @@ class PanelTests(unittest.TestCase):
         labels = [panel.itemcget(row["status"], "text") for row in panel._rows]
         self.assertEqual(labels, ["完成", "進行中", "失敗", "略過", "未執行"])
 
-    def test_connection_values_truncate_with_an_ellipsis_and_enable_copy(self):
-        panel = ConnectionPanel(self.window, lambda key: None)
-        panel.grid(row=0, column=0, sticky="ew")
-        self.window.update()
-        long_value = "4BD97AB29BE2A50140021BB95E562D924223C769870237597E0A1212FCF84F76" * 3
-        panel.set_values({"api_url": "https://100.107.93.232:8732/mobile/", "certificate_sha256": long_value})
-        self.window.update()
-        shown = panel.itemcget(panel._value_items["certificate_sha256"], "text")
-        self.assertTrue(shown.endswith("…"))
-        self.assertLess(len(shown), len(long_value))
-        self.assertEqual(panel.itemcget(panel._value_items["netbird_ip"], "text"), "—")
-        self.assertTrue(panel.copy_buttons["api_url"]._enabled)
-        self.assertFalse(panel.copy_buttons["netbird_ip"]._enabled)
-
-    def test_system_values_are_cut_to_their_column_instead_of_overlapping(self):
-        panel = SystemPanel(self.window)
-        panel.grid(row=0, column=0, sticky="ew")
-        panel.set_value("backup", "2026-07-17 15:43 · 共 200 份 " * 3)
-        self.window.update()
-        shown = panel.itemcget(panel._values["backup"], "text")
-        self.assertTrue(shown.endswith("…"))
-        right_edge = panel.bbox(panel._values["backup"])[2]
-        self.assertLessEqual(right_edge, panel.winfo_width())
-
-    def test_system_values_can_be_coloured(self):
-        panel = SystemPanel(self.window)
-        panel.grid(row=0, column=0, sticky="ew")
-        panel.set_value("accounts", "0（需要建立）", BROWN)
-        self.assertEqual(panel.itemcget(panel._values["accounts"], "fill"), BROWN)
-        self.assertEqual(panel.itemcget(panel._values["records"], "text"), "—")
-
     def test_status_bar_shows_shortcuts_only_without_accounts_and_pid_only_when_running(self):
         bar = StatusBar(self.window, lambda: None, lambda: None)
         bar.grid(row=0, column=0, sticky="ew")
@@ -207,18 +178,95 @@ class PanelTests(unittest.TestCase):
         # a long reason wraps onto more lines, making the bar taller instead of overflowing
         self.assertGreater(int(float(bar.cget("height"))), px(86))
 
-    def test_tab_bar_maps_clicks_to_tabs_and_underlines_the_active_one(self):
-        chosen = []
-        bar = TabBar(self.window, (("log", "日誌"), ("management", "管理")), chosen.append)
-        bar.grid(row=0, column=0, sticky="ew")
+    def test_steps_panel_can_be_titled_and_show_a_summary(self):
+        panel = StepsPanel(self.window, 2, title="啟動檢查")
+        panel.grid(row=0, column=0, sticky="ew")
+        panel.set_summary("2 項全部通過", GREEN)
         self.window.update()
-        bar.set_active("management")
-        self.assertEqual(bar.itemcget(bar._underline, "state"), "normal")
-        left, right = bar._cells["management"]
-        bar._click(_Event((left + right) // 2, px(10)))
-        self.assertEqual(chosen, ["management"])
-        bar._click(_Event(px(400), px(10)))  # empty area: nothing selected
-        self.assertEqual(chosen, ["management"])
+        self.assertEqual(panel.itemcget(panel._title_item, "text"), "啟動檢查")
+        self.assertEqual(panel.itemcget(panel._summary, "text"), "2 項全部通過")
+
+
+@unittest.skipIf(_ROOT is None, "no Tk display available")
+class PlanCWidgetTests(unittest.TestCase):
+    def setUp(self):
+        ui_theme.init_scale(_ROOT)
+        self.window = tk.Toplevel(_ROOT)
+        self.window.geometry("%dx%d" % (px(900), px(700)))
+        self.window.grid_columnconfigure(0, weight=1)
+        self.window.grid_columnconfigure(1, weight=1)
+
+    def tearDown(self):
+        self.window.destroy()
+
+    def test_sidebar_maps_clicks_to_pages_and_shows_badges(self):
+        chosen = []
+        bar = Sidebar(self.window, chosen.append)
+        bar.grid(row=0, column=0, sticky="ns")
+        self.window.update()
+        top, bottom = bar.item_bounds("log")
+        bar._click(_Event(px(40), (top + bottom) // 2))
+        self.assertEqual(chosen, ["log"])
+        bar._click(_Event(px(40), px(5)))  # the status card is not a page
+        self.assertEqual(chosen, ["log"])
+        self.assertEqual([key for key, _label, _icon in NAV_ITEMS][0], "overview")
+        bar.set_badge("log", 3)
+        bar.set_status("running", "運作中", "已運作 3 天 4 小時")
+        bar.set_active("log")
+        texts = [bar.itemcget(item, "text") for item in bar.find_all() if bar.type(item) == "text"]
+        self.assertIn("3", texts)
+        self.assertIn("已運作 3 天 4 小時", texts)
+
+    def test_key_value_panel_places_only_the_buttons_its_rows_use(self):
+        panel = KeyValuePanel(self.window, "公司筆電", "經 NetBird 私人 VPN")
+        panel.grid(row=0, column=1, sticky="ew")
+        panel.add_widget("copy_a", CanvasButton(panel, "複製", None, "gray", height=30))
+        panel.add_widget("copy_b", CanvasButton(panel, "複製", None, "gray", height=30))
+        self.window.update()
+        panel.set_rows([("a", "伺服器位址", "https://100.1.2.3:8732", True, "copy_a")])
+        self.window.update()
+        self.assertEqual(panel.itemcget(panel._windows["copy_a"][0], "state"), "normal")
+        self.assertEqual(panel.itemcget(panel._windows["copy_b"][0], "state"), "hidden")
+        texts = [panel.itemcget(item, "text") for item in panel.find_withtag("dyn") if panel.type(item) == "text"]
+        self.assertIn("伺服器位址", texts)
+
+    def test_table_link_reports_the_row_and_note_is_drawn(self):
+        clicked = []
+        table = TablePanel(self.window, "備份清單", (("時間", 1), ("檔案", 2)), "在資料夾中顯示", clicked.append)
+        table.grid(row=0, column=1, sticky="ew")
+        self.window.update()
+        table.set_rows([["2026-12-18 03:00", "auto.zip"], ["2026-12-17 03:00", "b.zip"]], note="還原會覆蓋資料")
+        self.window.update()
+        links = [item for item in table.find_withtag("dyn")
+                 if table.type(item) == "text" and table.itemcget(item, "text") == "在資料夾中顯示"]
+        self.assertEqual(len(links), 2)
+        tag = [t for t in table.gettags(links[1]) if t.startswith("link")][0]
+        table._links[tag]()
+        self.assertEqual(clicked, [1])
+        texts = [table.itemcget(item, "text") for item in table.find_withtag("dyn") if table.type(item) == "text"]
+        self.assertIn("還原會覆蓋資料", texts)
+
+    def test_toggle_panel_reports_the_flipped_value(self):
+        calls = []
+        panel = TogglePanel(self.window, "啟動與執行", lambda key, value: calls.append((key, value)))
+        panel.grid(row=0, column=1, sticky="ew")
+        self.window.update()
+        panel.set_rows([("auto_restart", "自動重啟", "說明", True, True), ("x", "停用的", "", False, False)])
+        self.window.update()
+        panel._on_toggle("auto_restart", False)
+        self.assertEqual(calls, [("auto_restart", False)])
+
+    def test_chip_bar_selects_by_click_and_shows_counts(self):
+        chosen = []
+        chips = ChipBar(self.window, (("all", "全部"), ("error", "錯誤")), chosen.append)
+        chips.grid(row=0, column=1, sticky="w")
+        chips.set_counts({"error": 2})
+        self.window.update()
+        left, right = chips._cells["error"]
+        chips._click(_Event((left + right) // 2, 5))
+        self.assertEqual((chosen, chips.active), (["error"], "error"))
+        texts = [chips.itemcget(item, "text") for item in chips.find_all() if chips.type(item) == "text"]
+        self.assertIn("錯誤 2", texts)
 
 
 if __name__ == "__main__":

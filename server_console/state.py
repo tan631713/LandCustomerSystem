@@ -37,7 +37,7 @@ _REACHED_BY_STAGE = {
     "pre_upgrade_backup": 3, "database": 3, "https": 5, "backup": 5, "server": 6,
 }
 
-RUNNING_REASON = "手機與公司筆電可透過 NetBird 連線。關閉視窗會縮到系統匣，伺服器不會停止。"
+RUNNING_REASON = "手機（Tailscale）與公司筆電（NetBird）可以連線。關閉視窗會縮到系統匣，伺服器不會停止。"
 NO_ACCOUNTS_REASON = "目前沒有任何帳號可以登入。請建立第一個管理員，或匯入遷移包。"
 NOT_STARTED_REASON = "伺服器已停止，手機與公司筆電目前無法連線。"
 

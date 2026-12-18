@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             app.start_server()
 
     def on_copy_url() -> None:
-        app._copy_text(app._connection_values.get("api_url", ""))
+        app.copy_text(app.mobile_url() or app._connection_values.get("api_url", ""))
 
     tray = TrayController(
         root,

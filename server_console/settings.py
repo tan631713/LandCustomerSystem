@@ -1,7 +1,7 @@
-"""console-settings.json: only the two options the spec allows to persist.
+"""console-settings.json: only the console options (no accounts or secrets).
 
 Never store account names, passwords, or anything else here -- the spec is
-explicit that this file holds only auto_restart and auto_start_on_login.
+explicit that this file holds only on/off options.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from server_console.paths import console_settings_path
 class ConsoleSettings:
     auto_restart: bool = True
     auto_start_on_login: bool = False
+    close_to_tray: bool = True
 
 
 def load_settings(path: Path | None = None) -> ConsoleSettings:
@@ -30,6 +31,7 @@ def load_settings(path: Path | None = None) -> ConsoleSettings:
     return ConsoleSettings(
         auto_restart=bool(raw.get("auto_restart", True)),
         auto_start_on_login=bool(raw.get("auto_start_on_login", False)),
+        close_to_tray=bool(raw.get("close_to_tray", True)),
     )
 
 

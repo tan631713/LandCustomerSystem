@@ -54,6 +54,35 @@ def _draw(name: str, size: int, color: str) -> Image.Image:
         draw.rounded_rectangle((3 * u, 13.5 * u, 21 * u, 20.5 * u), radius=2 * u, outline=color, width=width)
         for y in (7 * u, 17 * u):
             draw.ellipse((6 * u - width / 2, y - width / 2, 6 * u + width / 2, y + width / 2), fill=color)
+    elif name == "overview":
+        for box in ((4, 4, 11, 11), (13, 4, 20, 11), (4, 13, 11, 20), (13, 13, 20, 20)):
+            draw.rounded_rectangle(tuple(v * u for v in box), radius=1.5 * u, outline=color, width=width)
+    elif name == "link":
+        draw.line((4 * u, 8 * u, 18 * u, 8 * u), fill=color, width=width)
+        draw.line((14.5 * u, 4.5 * u, 18 * u, 8 * u, 14.5 * u, 11.5 * u), fill=color, width=width, joint="curve")
+        draw.line((20 * u, 16 * u, 6 * u, 16 * u), fill=color, width=width)
+        draw.line((9.5 * u, 12.5 * u, 6 * u, 16 * u, 9.5 * u, 19.5 * u), fill=color, width=width, joint="curve")
+    elif name == "user":
+        draw.ellipse((8 * u, 3.5 * u, 16 * u, 11.5 * u), outline=color, width=width)
+        draw.arc((4 * u, 13.5 * u, 20 * u, 29 * u), start=180, end=360, fill=color, width=width)
+    elif name == "import":
+        draw.line((12 * u, 3.5 * u, 12 * u, 14 * u), fill=color, width=width)
+        draw.line((7.5 * u, 9.5 * u, 12 * u, 14 * u, 16.5 * u, 9.5 * u), fill=color, width=width, joint="curve")
+        draw.line((4 * u, 15 * u, 4 * u, 20 * u, 20 * u, 20 * u, 20 * u, 15 * u), fill=color, width=width, joint="curve")
+    elif name == "list":
+        for y in (6, 12, 18):
+            draw.line((8.5 * u, y * u, 20 * u, y * u), fill=color, width=width)
+            draw.ellipse((3.6 * u, (y - 1.4) * u, 6.4 * u, (y + 1.4) * u), fill=color)
+    elif name == "gear":
+        import math
+
+        cx = cy = 12 * u
+        for index in range(8):
+            angle = index * math.pi / 4
+            draw.line((cx + 6.5 * u * math.cos(angle), cy + 6.5 * u * math.sin(angle),
+                       cx + 9.5 * u * math.cos(angle), cy + 9.5 * u * math.sin(angle)), fill=color, width=width)
+        draw.ellipse((5.5 * u, 5.5 * u, 18.5 * u, 18.5 * u), outline=color, width=width)
+        draw.ellipse((9.5 * u, 9.5 * u, 14.5 * u, 14.5 * u), outline=color, width=width)
     else:  # pragma: no cover - programming error
         raise ValueError(name)
     return image

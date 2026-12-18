@@ -14,7 +14,7 @@ import tkinter.font as tkfont
 FONT_UI = "Microsoft JhengHei UI"
 FONT_MONO = "Consolas"
 
-WINDOW_BG = "#EEF0F2"
+WINDOW_BG = "#F4F6F8"
 CARD_BG = "#FFFFFF"
 BORDER = "#D5D9DE"
 BUTTON_BORDER = "#C3C9D0"
@@ -34,6 +34,20 @@ BROWN = "#8A5A00"
 BROWN_BG = "#FDF3DC"
 GRAY = "#50575F"
 GRAY_BG = "#ECEEF0"
+
+# Left navigation (方案 C): a deep navy rail; the active item takes the page colour
+# so it reads as a tab that opens into the page.
+NAVY = "#17324D"
+NAVY_HOVER = "#1D3D5D"
+NAVY_CARD = "#1F4163"
+NAV_TEXT = "#C9D7E4"
+NAV_MUTED = "#8FA6BC"
+BADGE_BG = "#E7B54A"
+BADGE_TEXT = "#3A2A00"
+VALUE_BG = "#F3F6F8"
+VALUE_BORDER = "#E3E8EC"
+ROW_LINE = "#EEF1F4"
+LIVE_GREEN = "#4FD18B"
 
 # status -> (text colour, background colour)
 STATUS_PALETTE = {

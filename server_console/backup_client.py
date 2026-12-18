@@ -41,3 +41,10 @@ def backup_now(label: str = "console-manual") -> dict:
 
 def backup_status() -> dict:
     return _run(["--postgres", "--backup-status"])
+
+
+def backup_if_due(hours: int = 24, label: str = "auto") -> dict:
+    """The same call the start-up step makes, so a server that runs for days
+    still gets one backup a day (it is a no-op while a recent one exists)."""
+
+    return _run(["--postgres", "--backup-if-due-hours", str(hours), "--backup-label", label])

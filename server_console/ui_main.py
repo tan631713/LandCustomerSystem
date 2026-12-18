@@ -1,17 +1,23 @@
-"""Main window, laid out per 伺服器控制台_畫面規格.md (plain tkinter, see ui_theme.py)."""
+"""Main window, 方案 C: navy left rail with seven pages (plain tkinter, see ui_theme.py).
+
+ConsoleApp keeps the server lifecycle exactly as before (start / stop /
+auto-restart / management actions); only the layout and what is shown
+changed. Page widgets live in ui_pages.py.
+"""
 
 from __future__ import annotations
 
 import datetime
 import os
 import re
+import subprocess
 import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
-from server_console import admin_client, backup_client
+from server_console import admin_client, backup_client, overview_client, presenters, tailscale_client
 from server_console.diagnostics import DiagnosticsReader
 from server_console.process_manager import ProcessManager
 from server_console.services import PortMonitor, PostgresServiceMonitor, port_owner_pid
@@ -23,27 +29,25 @@ from server_console.state import (
     compute_display_state,
     step_log_line,
 )
-from server_console.ui_icons import icon
-from server_console.ui_management import ManagementTab
-from server_console.ui_theme import (
-    BORDER, BROWN, CARD_BG, FONT_MONO, GREEN, LOG_BG, PRIMARY, RED, TEXT, TEXT_MUTED, TEXT_SECONDARY, WINDOW_BG,
-    init_scale, px, scaled_font,
-)
-from server_console.ui_panels import ConnectionPanel, StatusBar, StepsPanel, SystemPanel, TabBar, TitleBar
-from server_console.ui_widgets import Box, CanvasButton, CanvasCheck, PageScroller, RoundedFrame
+from server_console.ui_pages import PAGE_TITLES, Pages
+from server_console.ui_sidebar import Sidebar
+from server_console.ui_theme import WINDOW_BG, init_scale, px
 
 try:
     from server_console.logging_setup import build_logger
 except Exception:  # pragma: no cover - logging must never block the UI
     build_logger = None
 
-CONSOLE_VERSION = "v1.9.4"
+CONSOLE_VERSION = "v1.10.0"
 _PS1_STEP_HEADER = re.compile(r"^\[\d+/\d+\]")
 _SERVER_PID = re.compile(r"Started server process \[(\d+)\]")
 
-LEVEL_LABELS = {"info": "一般", "warning": "警告", "error": "錯誤"}
-LEVEL_COLORS = {"info": TEXT_SECONDARY, "warning": BROWN, "error": RED}
 RUNNING_STATUSES = ("running", "no_accounts")
+LOG_LIMIT = 5000
+OVERVIEW_SECONDS = 60
+TAILSCALE_SECONDS = 60
+BACKUP_FILES_SECONDS = 60
+AUTO_BACKUP_CHECK_SECONDS = 15 * 60
 
 
 class ConsoleApp:
@@ -52,7 +56,7 @@ class ConsoleApp:
         init_scale(root)
         root.title("Land Customer System 伺服器控制台")
         root.geometry(f"{px(1040)}x{px(860)}")
-        root.minsize(px(820), px(560))
+        root.minsize(px(860), px(600))
         root.configure(bg=WINDOW_BG)
 
         self.process = ProcessManager()
@@ -66,6 +70,7 @@ class ConsoleApp:
 
         self._is_stopping = False
         self._busy = False
+        self._auto_backup_running = False
         self._starting_at: float | None = None
         self._started_wall: datetime.datetime | None = None
         self._user_requested_stop = False
@@ -73,19 +78,30 @@ class ConsoleApp:
         self._shown_tray_hint = False
         self._last_status = "not_started"
         self._last_display = None
+        self._last_diagnostics: dict = {}
         self._server_pid: int | None = None
         self._pid_lookup_running = False
         self._step_snapshot: dict[int, str] | None = None
-        self._log_lines: list[tuple[str, str, str]] = []  # (time, level, text)
-        self._errors_only = tk.BooleanVar(value=False)
-        self._signatures: dict[str, object] = {}
+        # (aware datetime, level, category, text)
+        self._log_lines: list[tuple[datetime.datetime, str, str, str]] = []
+        self._db_log_entries: list[tuple[datetime.datetime, str, str, str]] = []
         self._connection_values: dict[str, str] = {}
         self.admin_info: dict = {"account_count": None, "admins": []}
         self._admin_refreshing = False
         self._admin_refreshed_at = 0.0
         self.backup_info: dict = {}
+        self.backup_files: list[dict] = []
+        self.disk_free: int | None = None
         self._backup_refreshing = False
         self._backup_refreshed_at = 0.0
+        self.overview: dict | None = None
+        self.overview_error = ""
+        self._overview_refreshing = False
+        self._overview_refreshed_at = 0.0
+        self.tailscale: dict | None = None
+        self._tailscale_refreshing = False
+        self._tailscale_refreshed_at = 0.0
+        self._auto_backup_checked_at = time.monotonic()
         self.tray = None
 
         self._build()
@@ -94,155 +110,38 @@ class ConsoleApp:
         self._poll()
         self.root.after(800, lambda: self.refresh_admin_info(force=True))
         self.refresh_backup_info(force=True)
+        self.refresh_tailscale(force=True)
 
         if auto_start:
             self.root.after(500, self.start_server)
 
     # ================================================================ layout
     def _build(self) -> None:
-        self.page = PageScroller(self.root, background=WINDOW_BG)
-        self.page.pack(fill="both", expand=True)
-        content = self.page.content
-        content.grid_columnconfigure(0, weight=1)
-        content.grid_rowconfigure(1, weight=1)
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+        self.sidebar = Sidebar(self.root, self.show_page)
+        self.sidebar.grid(row=0, column=0, sticky="ns")
+        self.pages = Pages(self.root, self)
+        self.pages.grid(row=0, column=1, sticky="nsew")
+        self.sidebar.set_footer([f"控制台 {CONSOLE_VERSION}"])
+        self.current_page = None
+        self.show_page("overview")
 
-        self.auto_restart_var = tk.BooleanVar(value=self.settings.auto_restart)
-        TitleBar(
-            content, icon("server", PRIMARY, 24), "Land Customer System 伺服器控制台",
-            f"{CONSOLE_VERSION} · 家中伺服器", self.auto_restart_var, self._on_auto_restart_toggle,
-        ).grid(row=0, column=0, sticky="ew")
-        body = Box(content, bg=WINDOW_BG)
-        body.grid(row=1, column=0, sticky="nsew", padx=20, pady=(16, 20))
-        body.grid_columnconfigure(0, weight=1)
-        body.grid_rowconfigure(3, weight=1)
-        self._build_status_bar(body)
-        self._build_toolbar(body)
-        self._build_info(body)
-        self._build_tabs(body)
-
-    def _build_status_bar(self, body) -> None:
-        self.status_bar = StatusBar(
-            body, lambda: self._show_tab("management"), lambda: self._show_tab("management")
-        )
-        self.status_bar.grid(row=0, column=0, sticky="ew")
-
-    def _build_toolbar(self, body) -> None:
-        bar = Box(body, bg=WINDOW_BG)
-        bar.grid(row=1, column=0, sticky="ew", pady=12)
-        bar.grid_columnconfigure(6, weight=1)
-        self.start_button = CanvasButton(
-            bar, "啟動", self._on_start_clicked, "green", "play", width=87, texts=("重新啟動",)
-        )
-        self.stop_button = CanvasButton(bar, "停止", self.stop_server, "red", "stop", width=87)
-        self.restart_button = CanvasButton(bar, "重啟", self.restart_server, "gray", "restart", width=87)
-        self.start_button.grid(row=0, column=0)
-        self.stop_button.grid(row=0, column=1, padx=(8, 0))
-        self.restart_button.grid(row=0, column=2, padx=(8, 0))
-        Box(bar, bg=BORDER, width=1, height=28).grid(row=0, column=3, padx=16)
-        self.backup_button = CanvasButton(bar, "立即備份", self.backup_now, "gray", texts=("備份中…",))
-        self.open_backup_button = CanvasButton(bar, "開啟備份資料夾", self.open_backup_folder, "gray")
-        self.backup_button.grid(row=0, column=4)
-        self.open_backup_button.grid(row=0, column=5, padx=(8, 0))
-        self.open_mobile_button = CanvasButton(bar, "開啟手機網頁", self.open_mobile_page, "blue")
-        self.open_mobile_button.grid(row=0, column=7, sticky="e")
-
-    def _build_info(self, body) -> None:
-        info = Box(body, bg=WINDOW_BG)
-        info.grid(row=2, column=0, sticky="nsew", pady=(0, 16))
-        info.grid_columnconfigure(0, minsize=320)
-        info.grid_columnconfigure(1, weight=1)
-        info.grid_rowconfigure(0, weight=1)
-
-        self.steps_panel = StepsPanel(info, STEP_COUNT)
-        self.steps_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
-
-        right = Box(info, bg=WINDOW_BG)
-        right.grid(row=0, column=1, sticky="nsew")
-        right.grid_columnconfigure(0, weight=1)
-        self.connection_panel = ConnectionPanel(right, self._copy_connection)
-        self.connection_panel.grid(row=0, column=0, sticky="ew", pady=(0, 16))
-        self.connection_panel.set_qr("")
-        self.copy_buttons = self.connection_panel.copy_buttons
-        self.system_panel = SystemPanel(right)
-        self.system_panel.grid(row=1, column=0, sticky="ew")
-
-    def _build_tabs(self, body) -> None:
-        card = RoundedFrame(body, fill=CARD_BG, border=BORDER, radius=10)
-        card.grid(row=3, column=0, sticky="nsew")
-        card.grid_columnconfigure(0, weight=1)
-        card.grid_rowconfigure(1, weight=1)
-
-        self.tab_bar = TabBar(card, (("log", "日誌"), ("management", "管理")), self._show_tab)
-        self.tab_bar.grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
-        self.tab_bar.add_tool(
-            CanvasCheck(self.tab_bar, "只看錯誤", self._errors_only, command=self._render_log, bg=CARD_BG), 0
-        )
-        self.tab_bar.add_tool(
-            CanvasButton(self.tab_bar, "複製全部", self._copy_all_logs, "gray", height=32, font_size=12,
-                         backdrop=CARD_BG), 12
-        )
-        self.tab_bar.add_tool(
-            CanvasButton(self.tab_bar, "開啟日誌資料夾", self._open_log_folder, "gray", height=32, font_size=12,
-                         backdrop=CARD_BG), 8
-        )
-
-        holder = Box(card, bg=CARD_BG)
-        holder.grid(row=1, column=0, sticky="nsew", padx=1, pady=(0, 1))
-        holder.grid_columnconfigure(0, weight=1)
-        holder.grid_rowconfigure(0, weight=1)
-        self.log_frame = RoundedFrame(holder, fill=LOG_BG, border=None, radius=8)
-        self.log_frame.grid_columnconfigure(0, weight=1)
-        self.log_frame.grid_rowconfigure(0, weight=1)
-        self.log_text = tk.Text(
-            self.log_frame, height=1, width=1, bg=LOG_BG, fg=TEXT_SECONDARY,
-            font=scaled_font(12.5, family=FONT_MONO), wrap="word", relief="flat", bd=0, highlightthickness=0,
-            padx=px(20), pady=px(8), tabs=(px(72), px(121)), spacing1=px(3), spacing3=px(3),
-            state="disabled", cursor="arrow",
-        )
-        log_scrollbar = ttk.Scrollbar(self.log_frame, orient="vertical", command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=log_scrollbar.set)
-        self.log_text.grid(row=0, column=0, sticky="nsew", padx=(px(3), 0), pady=px(4))
-        log_scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, px(3)), pady=px(4))
-        self.log_text.tag_configure("row_warning", background="#FDF3DC")
-        self.log_text.tag_configure("row_error", background="#FCEBEA")
-        self.log_text.tag_configure("time", foreground=TEXT_MUTED)
-        for level, color in LEVEL_COLORS.items():
-            self.log_text.tag_configure(f"level_{level}", foreground=color)
-        self.log_text.tag_configure("text_error", foreground=RED)
-
-        self._pages: dict[str, tk.Widget] = {"log": self.log_frame}
-        self.management_holder = Box(holder, bg=CARD_BG)
-        self.management: ManagementTab | None = None  # built after the window is shown (see below)
-        self._pages["management"] = self.management_holder
-        self._current_tab = None
-        self._show_tab("log")
-        # after_idle: 先讓 Tk 把已建好的畫面畫出來，再過一下下才建管理分頁
-        self.root.after_idle(lambda: self.root.after(100, self._ensure_management))
-
-    def _ensure_management(self) -> ManagementTab:
-        """The 管理 tab has ~40 native windows; building them after the first paint
-        (or the moment the tab is needed) keeps the window from waiting on them."""
-
-        if self.management is None:
-            self.management = ManagementTab(self.management_holder, self)
-        return self.management
-
-    # ============================================================== tab handling
-    def _show_tab(self, key: str) -> None:
-        if key == self._current_tab:
+    def show_page(self, key: str) -> None:
+        if key == self.current_page:
             return
-        self._current_tab = key
-        if key == "management":
-            self._ensure_management()
-        for name, page in self._pages.items():
-            if name == key:
-                page.grid(row=0, column=0, sticky="nsew")
-            else:
-                page.grid_forget()
-        self.tab_bar.set_active(key)
-        self.tab_bar.set_tools_visible(key == "log")
-        if key != "log":
+        self.current_page = key
+        self.sidebar.set_active(key)
+        self.pages.show(key)
+        if key in ("accounts", "migration"):
+            self.pages.ensure_forms()
             self.refresh_admin_info(force=True)
+        if key in ("overview", "accounts", "log"):
+            self.refresh_overview()
+        if key in ("backup", "overview"):
+            self.refresh_backup_info()
+        if key in ("connection", "overview"):
+            self.refresh_tailscale()
 
     def _on_mousewheel(self, event) -> None:
         widget = self.root.winfo_containing(event.x_root, event.y_root)
@@ -250,75 +149,82 @@ class ConsoleApp:
             return
         node = widget
         while node is not None:
-            if node is self.log_text:
+            if node is self.pages.log_text:
                 return
             node = getattr(node, "master", None)
-        if self._current_tab == "management" and self.management and self.management.scroller.contains(widget):
-            if self.management.scroller.is_scrollable():
-                self.management.scroller.scroll(event.delta)
-                return
-        self.page.scroll(event.delta)
+        scroller = self.pages.scroller(self.current_page)
+        if scroller is not None and scroller.contains(widget):
+            scroller.scroll(event.delta)
 
-    def _on_auto_restart_toggle(self) -> None:
-        self.settings.auto_restart = self.auto_restart_var.get()
+    # ================================================================ settings
+    def set_setting(self, key: str, value: bool) -> None:
+        if key == "auto_start_on_login":
+            try:
+                from server_console import autostart
+
+                autostart.set_enabled(value)
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                messagebox.showerror("登入後自動啟動", f"無法變更 Windows 啟動設定：{exc}")
+                return
+        setattr(self.settings, key, value)
         save_settings(self.settings)
+        self.pages.render_settings()
+
+    def autostart_enabled(self) -> bool | None:
+        try:
+            from server_console import autostart
+
+            return autostart.is_enabled()
+        except Exception:  # noqa: BLE001 - not on Windows
+            return None
 
     # ================================================================== logging
-    @staticmethod
-    def _classify_line(line: str) -> str:
-        if line.startswith("INFO:"):
-            return "info"
-        if "WARNING" in line or line.startswith("警告"):
-            return "warning"
-        if "ERROR" in line or "Traceback" in line:
-            return "error"
-        return "info"
-
     def append_log(self, text: str, level: str | None = None) -> None:
-        level = level or self._classify_line(text)
-        stamp = datetime.datetime.now().strftime("%H:%M:%S")
-        self._log_lines.append((stamp, level, text))
+        level, category = presenters.classify_line(text, level)
+        if category == "request":
+            text = presenters.tidy_request(text)
+        moment = datetime.datetime.now().astimezone()
+        entry = (moment, level, category, text)
+        self._log_lines.append(entry)
+        if len(self._log_lines) > LOG_LIMIT:
+            del self._log_lines[: len(self._log_lines) - LOG_LIMIT]
         if self.logger:
             self.logger.info(text)
-        if not self._errors_only.get() or level == "error":
-            self._write_log_row(stamp, level, text)
+        self.pages.log_appended(entry)
 
-    def _write_log_row(self, stamp: str, level: str, text: str) -> None:
-        inner = self.log_text
-        self.log_text.configure(state="normal")
-        row = f"row_{level}" if level in ("warning", "error") else ""
-        tags = (row,) if row else ()
-        inner.insert("end", f"{stamp}\t", ("time",) + tags)
-        inner.insert("end", f"{LEVEL_LABELS.get(level, level)}\t", (f"level_{level}",) + tags)
-        inner.insert("end", f"{text}\n", (("text_error",) if level == "error" else ()) + tags)
-        inner.see("end")
-        self.log_text.configure(state="disabled")
+    def log_entries(self) -> list[tuple[datetime.datetime, str, str, str]]:
+        return sorted(self._log_lines + self._db_log_entries, key=lambda entry: entry[0])
 
-    def _render_log(self) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-        for stamp, level, text in self._log_lines:
-            if not self._errors_only.get() or level == "error":
-                self._write_log_row(stamp, level, text)
+    def copy_all_logs(self) -> None:
+        lines = [
+            f"{moment:%m-%d %H:%M:%S}  {presenters.tag_label(level, category)}  {text}"
+            for moment, level, category, text in self.pages.visible_log_entries()
+        ]
+        self.copy_text("\n".join(lines))
 
-    def _copy_all_logs(self) -> None:
-        self._copy_text("\n".join(f"{stamp}  {LEVEL_LABELS.get(level, level)}  {text}" for stamp, level, text in self._log_lines))
-
-    def _open_log_folder(self) -> None:
+    def open_log_folder(self) -> None:
         from server_console.paths import console_log_directory
 
-        self._open_folder(console_log_directory())
+        self.open_folder(console_log_directory())
 
     # ============================================================== small helpers
-    def _copy_text(self, value: str) -> None:
+    def copy_text(self, value: str) -> None:
         if value:
             self.root.clipboard_clear()
             self.root.clipboard_append(value)
 
-    def _open_folder(self, path) -> None:
-        path.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(path))  # noqa: S606 - opening a local folder, not a downloaded file
+    def open_folder(self, path) -> None:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))  # noqa: S606 - opening a local folder, not a downloaded file
+        except (OSError, AttributeError) as exc:
+            messagebox.showerror("開啟資料夾", f"無法開啟資料夾：{exc}")
+
+    def show_in_folder(self, file_path: str) -> None:
+        try:
+            subprocess.Popen(["explorer", "/select,", str(file_path)])  # noqa: S603,S607 - local file
+        except OSError as exc:
+            messagebox.showerror("在資料夾中顯示", f"無法開啟檔案總管：{exc}")
 
     def _run_job(self, work, done) -> None:
         """Run blocking `work()` off the Tk thread; call `done(result)` back on it."""
@@ -346,8 +252,12 @@ class ConsoleApp:
     def account_count(self):
         return self.admin_info.get("account_count")
 
+    @property
+    def is_running(self) -> bool:
+        return self._last_display is not None and self._last_display.status in RUNNING_STATUSES
+
     # ================================================================= actions
-    def _on_start_clicked(self) -> None:
+    def on_start_clicked(self) -> None:
         if self._last_display is not None and self._last_display.status == "error" and self.process.is_alive():
             self.restart_server()
         else:
@@ -378,6 +288,7 @@ class ConsoleApp:
 
         def done(_result):
             self._is_stopping = False
+            self._started_wall = None
             self.append_log("[控制台] 家中伺服器已停止。")
             if then:
                 then()
@@ -388,15 +299,15 @@ class ConsoleApp:
         self.stop_server(ask_confirm=False, then=self.start_server)
 
     def backup_now(self) -> None:
-        if self._busy:
+        if self._busy or self._auto_backup_running:
             return
         self._busy = True
-        self.backup_button.set_label("備份中…")
+        self.pages.set_backup_busy(True)
         self.append_log("[控制台] 正在建立立即備份...")
 
         def done(result):
             self._busy = False
-            self.backup_button.set_label("立即備份")
+            self.pages.set_backup_busy(False)
             result = result or {}
             if result.get("status") == "ok":
                 self.append_log("[控制台] 立即備份完成。")
@@ -409,15 +320,59 @@ class ConsoleApp:
 
         self._run_job(backup_client.backup_now, done)
 
-    def open_backup_folder(self) -> None:
+    def _auto_backup_tick(self) -> None:
+        """While the server keeps running for days the start-up backup step
+        never runs again, so the console asks for the daily one itself."""
+
+        if time.monotonic() - self._auto_backup_checked_at < AUTO_BACKUP_CHECK_SECONDS:
+            return
+        if self._busy or self._auto_backup_running or not self.is_running:
+            return
+        latest = presenters.parse_time(self.backup_info.get("latest_backup_at"))
+        now = datetime.datetime.now().astimezone()
+        self._auto_backup_checked_at = time.monotonic()
+        if latest is not None and (now - latest).total_seconds() < 24 * 3600:
+            return
+        self._auto_backup_running = True
+        self.pages.set_backup_busy(True)
+        self.append_log("[控制台] 超過 24 小時沒有備份，開始每日自動備份...")
+
+        def done(result):
+            self._auto_backup_running = False
+            self.pages.set_backup_busy(False)
+            result = result or {}
+            if result.get("status") == "ok":
+                if result.get("skipped"):
+                    self.append_log("[控制台] 24 小時內已有備份，略過自動備份。")
+                else:
+                    self.append_log("[控制台] 每日自動備份完成。")
+            else:
+                message = result.get("message") or "請查看日誌。"
+                self.append_log(f"[控制台] 每日自動備份失敗：{message}", "error")
+                if self.tray:
+                    self.tray.notify("家中伺服器控制台", "每日自動備份失敗，請打開控制台查看。")
+            self.refresh_backup_info(force=True)
+
+        self._run_job(backup_client.backup_if_due, done)
+
+    def backup_folder(self):
+        from pathlib import Path
+
         from server_console.paths import backup_directory
 
-        self._open_folder(backup_directory())
+        configured = self.backup_info.get("backup_directory")
+        return Path(configured) if configured else backup_directory()
+
+    def open_backup_folder(self) -> None:
+        self.open_folder(self.backup_folder())
 
     def open_mobile_page(self) -> None:
-        url = self._connection_values.get("api_url", "")
+        url = self.mobile_url() or self._connection_values.get("api_url", "")
         if url:
             webbrowser.open(url)
+
+    def mobile_url(self) -> str:
+        return (self.tailscale or {}).get("mobile_url", "") if self.is_running else ""
 
     def run_management_action(self, action, *, title, success_title, on_done=None) -> None:
         """Stop the server (if running) -> run `action()` -> start it again, always,
@@ -479,17 +434,90 @@ class ConsoleApp:
     def refresh_backup_info(self, force: bool = False) -> None:
         if self._backup_refreshing:
             return
-        if not force and time.monotonic() - self._backup_refreshed_at < 30:
+        if not force and time.monotonic() - self._backup_refreshed_at < BACKUP_FILES_SECONDS:
             return
         self._backup_refreshing = True
+
+        def work():
+            status = backup_client.backup_status()
+            directory = status.get("backup_directory") if isinstance(status, dict) else None
+            directory = directory or str(self.backup_folder())
+            return {
+                "status": status,
+                "files": overview_client.list_backup_files(directory),
+                "free": overview_client.disk_free_bytes(directory),
+            }
 
         def done(result):
             self._backup_refreshing = False
             self._backup_refreshed_at = time.monotonic()
-            if isinstance(result, dict) and result.get("status") in ("ok", "warning"):
-                self.backup_info = result
+            if not isinstance(result, dict) or "files" not in result:
+                return
+            status = result.get("status")
+            if isinstance(status, dict) and status.get("status") in ("ok", "warning"):
+                self.backup_info = status
+            self.backup_files = result["files"]
+            self.disk_free = result["free"]
+            self.pages.render_backup()
+            self.pages.render_overview()
 
-        self._run_job(backup_client.backup_status, done)
+        self._run_job(work, done)
+
+    def refresh_overview(self, force: bool = False) -> None:
+        if self._overview_refreshing or self._busy:
+            return
+        if not self.is_running:
+            return
+        if not force and time.monotonic() - self._overview_refreshed_at < OVERVIEW_SECONDS:
+            return
+        self._overview_refreshing = True
+
+        def done(result):
+            self._overview_refreshing = False
+            self._overview_refreshed_at = time.monotonic()
+            if isinstance(result, dict) and result.get("status") == "ok":
+                self.overview = result
+                self.overview_error = ""
+                self._db_log_entries = self._entries_from_overview(result)
+            else:
+                message = (result or {}).get("message") if isinstance(result, dict) else ""
+                self.overview_error = message or "讀不到伺服器資料。"
+            self.pages.render_overview()
+            self.pages.render_accounts()
+            self.pages.render_settings()
+            self.pages.rerender_log()
+
+        self._run_job(overview_client.console_overview, done)
+
+    @staticmethod
+    def _entries_from_overview(overview: dict) -> list[tuple[datetime.datetime, str, str, str]]:
+        entries = []
+        for change in overview.get("changes") or []:
+            moment = presenters.parse_time(change.get("at"))
+            if moment is not None:
+                entries.append((moment, "info", "change", presenters.change_text(change)))
+        for user in overview.get("users") or []:
+            moment = presenters.parse_time(user.get("last_login_at"))
+            if moment is not None:
+                entries.append((moment, "info", "login", f"{user.get('username')}　最後一次登入"))
+        return entries
+
+    def refresh_tailscale(self, force: bool = False) -> None:
+        if self._tailscale_refreshing:
+            return
+        if not force and time.monotonic() - self._tailscale_refreshed_at < TAILSCALE_SECONDS:
+            return
+        self._tailscale_refreshing = True
+
+        def done(result):
+            self._tailscale_refreshing = False
+            self._tailscale_refreshed_at = time.monotonic()
+            if isinstance(result, dict) and "installed" in result:
+                self.tailscale = result
+            self.pages.render_connection()
+            self.pages.render_overview()
+
+        self._run_job(tailscale_client.read_tailscale, done)
 
     # =============================================================== polling
     def _poll(self) -> None:
@@ -516,6 +544,7 @@ class ConsoleApp:
 
     def _update_state(self) -> None:
         diagnostics = self.diagnostics.read()
+        self._last_diagnostics = diagnostics
         process_alive = self.process.is_alive()
         port_open = bool(self.port_monitor.is_open())
         startup_elapsed = time.monotonic() - self._starting_at if self._starting_at is not None else None
@@ -539,52 +568,64 @@ class ConsoleApp:
             self._server_pid = None
 
         previous = self._last_status
-        self._render_status(display)
+        self._last_display = display
+        running = display.status in RUNNING_STATUSES
+        self._connection_values = {
+            key: (str(diagnostics.get(key) or "") if running else "")
+            for key in ("api_url", "certificate_url", "certificate_sha256", "netbird_ip")
+        }
         self._log_step_transitions(display)
-        self._render_steps(display)
-        self._render_connection(diagnostics, display)
-        self._render_system(diagnostics, display)
-        self._render_buttons(display, process_alive)
-        if self.management is not None:
-            self.management.refresh(
-                account_count=self._effective_account_count(diagnostics, display),
-                admins=self.admin_info.get("admins"), busy=self._busy,
-            )
+        self.pages.render_state(display, diagnostics, process_alive)
+        self._render_sidebar(display, diagnostics)
         if display.status == "no_accounts" and previous != "no_accounts":
             self.append_log("資料庫尚無帳號：請建立第一個管理員，或匯入遷移包。", "warning")
-            self._show_tab("management")
+            self.show_page("accounts")
+        if display.status in RUNNING_STATUSES and previous not in RUNNING_STATUSES:
+            self.refresh_overview(force=True)
+            self.refresh_tailscale(force=True)
+            self.refresh_backup_info(force=True)
         self._handle_unexpected_stop(display.status)
         if not self._busy:
             self.refresh_admin_info()
             self.refresh_backup_info()
+            self.refresh_overview()
+            self.refresh_tailscale()
+            self._auto_backup_tick()
         self._last_status = display.status
-        self._last_display = display
         if self.tray:
             self.tray.set_status(display.status)
 
-    def _effective_account_count(self, diagnostics, display):
-        if display.status in RUNNING_STATUSES and diagnostics.get("account_count") is not None:
-            return diagnostics.get("account_count")
-        return self.admin_info.get("account_count")
+    def started_at(self, diagnostics: dict) -> datetime.datetime | None:
+        if self._started_wall is not None:
+            return self._started_wall
+        return presenters.parse_time(diagnostics.get("checked_at")) if self.is_running else None
 
-    # ============================================================== rendering
-    def _changed(self, name: str, signature) -> bool:
-        if self._signatures.get(name) == signature:
-            return False
-        self._signatures[name] = signature
-        return True
-
-    def _render_status(self, display) -> None:
-        pid_text = f"PID {self._server_pid} · :8732" if self._server_pid else ""
-        if not self._changed("status", (display.status, display.title, display.reason, pid_text)):
-            return
-        self.status_bar.set_state(display.status, display.title, display.reason, pid_text)
-
-    def _render_steps(self, display) -> None:
-        signature = tuple((step.status, step.name, step.reason) for step in display.steps)
-        if not self._changed("steps", signature):
-            return
-        self.steps_panel.set_rows(display.steps)
+    def _render_sidebar(self, display, diagnostics) -> None:
+        now = datetime.datetime.now().astimezone()
+        status = display.status
+        if status in RUNNING_STATUSES:
+            uptime = presenters.uptime_text(self.started_at(diagnostics), now)
+            subtitle = f"已運作 {uptime}" if uptime else "連線正常"
+            title = "運作中" if status == "running" else "尚無帳號"
+        elif status == "starting":
+            title, subtitle = "啟動中", f"第 {display.current_step or 1}/{STEP_COUNT} 步"
+        elif status == "error":
+            title, subtitle = "錯誤", display.title.replace("錯誤：", "")
+        elif status == "stopping":
+            title, subtitle = "停止中", ""
+        else:
+            title, subtitle = "未啟動", "手機和筆電連不到"
+        self.sidebar.set_status(status, title, subtitle)
+        problems = sum(
+            1 for moment, level, _category, _text in self._log_lines
+            if level in ("warning", "error") and moment.date() == now.date()
+        )
+        self.sidebar.set_badge("log", problems)
+        version = (self.overview or {}).get("server_version")
+        footer = [f"伺服器 v{version}" if version else "伺服器 —", f"控制台 {CONSOLE_VERSION}"]
+        if self._server_pid and status in RUNNING_STATUSES:
+            footer.append(f"PID {self._server_pid} · :8732")
+        self.sidebar.set_footer(footer)
 
     def _log_step_transitions(self, display) -> None:
         current = {step.n: step.status for step in display.steps}
@@ -603,86 +644,10 @@ class ConsoleApp:
                     self.append_log(entry[1], entry[0])
         self._step_snapshot = dict(current)
 
-    def _render_connection(self, diagnostics, display) -> None:
-        running = display.status in RUNNING_STATUSES
-        values = {
-            key: (str(diagnostics.get(key) or "") if running else "")
-            for key in ("api_url", "certificate_url", "certificate_sha256", "netbird_ip")
-        }
-        self._connection_values = values
-        if not self._changed("connection", (running, tuple(values.items()))):
-            return
-        self.connection_panel.set_values(values)
-        self.connection_panel.set_qr(values["api_url"] if running else "")
-
-    def _render_system(self, diagnostics, display) -> None:
-        running = display.status in RUNNING_STATUSES
-        snapshot = self.services.snapshot()
-        if snapshot is None:
-            service = diagnostics.get("postgresql_service") or "—"
-            state = diagnostics.get("postgresql_status") or ""
-        else:
-            service, state = snapshot
-        installed = snapshot is None or service is not None
-        backup_text = "—"
-        if self.backup_info.get("latest_backup_at"):
-            try:
-                moment = datetime.datetime.fromisoformat(self.backup_info["latest_backup_at"]).astimezone()
-                backup_text = f"{moment:%Y-%m-%d %H:%M} · 共 {self.backup_info.get('backup_count', 0)} 份"
-            except ValueError:
-                backup_text = "—"
-        account_count = diagnostics.get("account_count") if running else None
-        record_count = diagnostics.get("record_count") if running else None
-        database = diagnostics.get("database_status") if running else None
-        signature = (
-            service, state, installed, running, backup_text, account_count, record_count, database,
-        )
-        if not self._changed("system", signature):
-            return
-        panel = self.system_panel
-        panel.set_value("service", (service or "未安裝") if installed else "未安裝", TEXT if installed else RED)
-        if not installed or not state:
-            panel.set_value("service_state", "—")
-        else:
-            note = "（伺服器已停）" if state == "Running" and not running else ""
-            panel.set_value("service_state", f"{state}{note}", GREEN if state == "Running" else RED)
-        panel.set_value(
-            "database", ("正常" if database == "ok" else str(database)) if database else "—",
-            GREEN if database == "ok" else TEXT,
-        )
-        if account_count is None:
-            panel.set_value("accounts", "—")
-        elif account_count == 0:
-            panel.set_value("accounts", "0（需要建立）", BROWN)
-        else:
-            panel.set_value("accounts", str(account_count))
-        panel.set_value("records", "—" if record_count is None else str(record_count))
-        panel.set_value("backup", backup_text)
-
-    def _render_buttons(self, display, process_alive: bool) -> None:
-        status = display.status
-        busy = self._busy
-        stuck = status == "error" and process_alive
-        signature = (status, busy, stuck)
-        if not self._changed("buttons", signature):
-            return
-        self.start_button.set_label("重新啟動" if stuck else "啟動")
-        self.start_button.set_enabled(not busy and status in ("not_started", "error"))
-        running = status in RUNNING_STATUSES
-        self.stop_button.set_enabled(not busy and running)
-        self.restart_button.set_enabled(not busy and running)
-        self.open_mobile_button.set_enabled(running)
-        self.backup_button.set_enabled(not busy and status != "stopping")
-        self.open_backup_button.set_enabled(True)
-
-    def _copy_connection(self, key: str) -> None:
-        value = self._connection_values.get(key, "")
-        if not value:
-            return
-        self._copy_text(value)
-        button = self.copy_buttons[key]
-        button.set_label("已複製")
-        self.root.after(2000, lambda: button.set_label("複製"))
+    def effective_account_count(self, diagnostics):
+        if self.is_running and diagnostics.get("account_count") is not None:
+            return diagnostics.get("account_count")
+        return self.admin_info.get("account_count")
 
     # ====================================================== auto-restart on stop
     def _handle_unexpected_stop(self, status: str) -> None:
@@ -707,13 +672,15 @@ class ConsoleApp:
 
     # =========================================================== window / tray
     def _on_close_button(self) -> None:
+        if not self.settings.close_to_tray or self.tray is None:
+            self.exit_application()
+            return
         self.root.withdraw()
         if not self._shown_tray_hint:
             self._shown_tray_hint = True
-            if self.tray:
-                self.tray.notify(
-                    "家中伺服器控制台", "控制台已縮到系統匣，伺服器仍在背景執行。點兩下圖示可再打開。"
-                )
+            self.tray.notify(
+                "家中伺服器控制台", "控制台已縮到系統匣，伺服器仍在背景執行。點兩下圖示可再打開。"
+            )
 
     def show_window(self) -> None:
         self.root.deiconify()
@@ -731,3 +698,6 @@ class ConsoleApp:
                 self.stop_server(ask_confirm=False, then=finish)
                 return
         finish()
+
+
+__all__ = ["ConsoleApp", "PAGE_TITLES", "CONSOLE_VERSION"]

@@ -226,9 +226,178 @@ def run_migration_import(argv=None):
         return _emit("error", f"匯入遷移包失敗：{exc}")
 
 
+_OVERVIEW_DAYS = 14
+_OVERVIEW_LIMIT = 300
+_VALUE_PREVIEW = 80
+
+
+def _iso(value):
+    if value is None:
+        return ""
+    try:
+        return value.isoformat()
+    except AttributeError:
+        return str(value)
+
+
+def _preview(value):
+    text = "" if value is None else str(value)
+    text = " ".join(text.split())
+    return text if len(text) <= _VALUE_PREVIEW else text[: _VALUE_PREVIEW - 1] + "…"
+
+
+def _land_text(district, section, land_number):
+    parts = [str(part).strip() for part in (district, section) if part and str(part).strip()]
+    if land_number and str(land_number).strip():
+        parts.append(f"{str(land_number).strip()} 地號")
+    return " ".join(parts)
+
+
+def run_console_overview(argv=None):
+    """Read-only facts for the console's 總覽 / 帳號 / 日誌 pages.
+
+    Field-level history comes from record_change_logs. Encrypted fields
+    (owner name, ID, address, notes...) are stored as ciphertext that only a
+    signed-in client can open, so they are reported as "changed" without any
+    value. The actor is the audit/operation log row written in the same
+    transaction (PostgreSQL CURRENT_TIMESTAMP is the transaction start time,
+    so both rows carry the identical timestamp).
+    """
+
+    import psycopg
+
+    from customer_security import ENCRYPTED_FIELDS
+
+    try:
+        from customer_version import APP_VERSION, MOBILE_ASSET_VERSION
+    except Exception:  # noqa: BLE001 - version text is informational only
+        APP_VERSION, MOBILE_ASSET_VERSION = "", ""
+
+    try:
+        dsn = load_postgres_dsn()
+        with psycopg.connect(dsn, connect_timeout=5) as connection:
+            counts_row = connection.execute(
+                """
+                SELECT (SELECT COUNT(*) FROM owners), (SELECT COUNT(*) FROM lands),
+                       (SELECT COUNT(*) FROM ownerships), (SELECT COUNT(*) FROM users)
+                """
+            ).fetchone()
+            user_rows = connection.execute(
+                """
+                SELECT username, display_name, role, active, last_login_at
+                FROM users ORDER BY lower(username)
+                """
+            ).fetchall()
+            change_rows = connection.execute(
+                """
+                SELECT c.created_at, c.action_type, c.field_key, c.field_label,
+                       c.old_value, c.new_value, c.ownership_id,
+                       l.district, l.section, l.land_number,
+                       COALESCE(
+                           (SELECT a.actor FROM audit_logs a
+                            WHERE a.entity_type = 'ownership' AND a.entity_id = c.ownership_id
+                              AND a.created_at = c.created_at
+                            ORDER BY a.id DESC LIMIT 1),
+                           (SELECT p.actor_username FROM operation_logs p
+                            WHERE p.action_type = '修改歷史' AND p.created_at = c.created_at
+                            ORDER BY p.id DESC LIMIT 1),
+                           ''
+                       ) AS actor
+                FROM record_change_logs c
+                LEFT JOIN ownerships o ON o.id = c.ownership_id
+                LEFT JOIN lands l ON l.id = o.land_id
+                WHERE c.created_at >= CURRENT_TIMESTAMP - make_interval(days => %s)
+                ORDER BY c.created_at DESC, c.id DESC
+                LIMIT %s
+                """,
+                (_OVERVIEW_DAYS, _OVERVIEW_LIMIT),
+            ).fetchall()
+            save_rows = connection.execute(
+                """
+                SELECT a.created_at, COALESCE(a.actor, ''), a.action_type, a.entity_id,
+                       l.district, l.section, l.land_number
+                FROM audit_logs a
+                LEFT JOIN ownerships o ON o.id = a.entity_id
+                LEFT JOIN lands l ON l.id = o.land_id
+                WHERE a.entity_type = 'ownership'
+                  AND a.created_at >= CURRENT_TIMESTAMP - make_interval(days => %s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM record_change_logs c
+                      WHERE c.ownership_id = a.entity_id AND c.created_at = a.created_at
+                  )
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT %s
+                """,
+                (_OVERVIEW_DAYS, _OVERVIEW_LIMIT),
+            ).fetchall()
+    except Exception as exc:  # noqa: BLE001 - single JSON contract for the console
+        return _emit("error", f"無法讀取伺服器資料：{exc}")
+
+    changes = []
+    for row in change_rows:
+        (created_at, action_type, field_key, field_label, old_value, new_value,
+         ownership_id, district, section, land_number, actor) = row
+        encrypted = str(field_key or "") in ENCRYPTED_FIELDS
+        changes.append({
+            "at": _iso(created_at),
+            "kind": "change",
+            "action": str(action_type or "修改資料"),
+            "actor": str(actor or ""),
+            "record_id": ownership_id,
+            "land": _land_text(district, section, land_number),
+            "field": str(field_label or field_key or ""),
+            "encrypted": encrypted,
+            "old": "" if encrypted else _preview(old_value),
+            "new": "" if encrypted else _preview(new_value),
+        })
+    for row in save_rows:
+        created_at, actor, action_type, entity_id, district, section, land_number = row
+        action = str(action_type or "")
+        if "create" in action:
+            label = "新增"
+        elif "delete" in action:
+            label = "刪除"
+        else:
+            label = "修改"
+        changes.append({
+            "at": _iso(created_at),
+            "kind": "save",
+            "action": label,
+            "actor": str(actor or ""),
+            "record_id": entity_id,
+            "land": _land_text(district, section, land_number),
+            "field": "",
+            "encrypted": False,
+            "old": "",
+            "new": "",
+        })
+    changes.sort(key=lambda item: item["at"], reverse=True)
+
+    owners, lands, ownerships, users = (int(value or 0) for value in counts_row)
+    return _emit(
+        "ok", "",
+        server_version=str(APP_VERSION or ""),
+        mobile_asset_version=str(MOBILE_ASSET_VERSION or ""),
+        counts={"owners": owners, "lands": lands, "ownerships": ownerships, "users": users},
+        users=[
+            {
+                "username": str(username),
+                "display_name": str(display_name or ""),
+                "role": str(role or ""),
+                "active": bool(active),
+                "last_login_at": _iso(last_login_at),
+            }
+            for username, display_name, role, active, last_login_at in user_rows
+        ],
+        changes=changes[:_OVERVIEW_LIMIT],
+        days=_OVERVIEW_DAYS,
+    )
+
+
 SUBCOMMANDS = {
     "admin-list": run_admin_list,
     "admin-recover": run_admin_recover,
     "admin-bootstrap": run_admin_bootstrap,
     "migration-import": run_migration_import,
+    "console-overview": run_console_overview,
 }

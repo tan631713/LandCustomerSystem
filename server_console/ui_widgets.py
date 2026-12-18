@@ -29,6 +29,7 @@ BUTTON_STYLES = {
     "brown": (CARD_BG, BROWN, BROWN, "#FDF8EA"),
     "primary": (PRIMARY, "#FFFFFF", None, "#184D8C"),
     "dark": (CARD_BG, TEXT, TEXT, "#F3F5F7"),
+    "navy": ("#17324D", "#FFFFFF", None, "#21456A"),
 }
 
 _SUPERSAMPLE = 3
